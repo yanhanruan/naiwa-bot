@@ -67,6 +67,14 @@ export function checkResults(seen, now = Date.now()) {
       text: (since) => `⚠ 奶蛙：${when(since, now)} 起连不上 SnowLuma，群里叫它都没用`,
       okText: () => '✓ 奶蛙：又连上 SnowLuma 了',
     });
+    // B 站小号登录过期（奶蛙发现时记在心跳表里）：AI 总结拿不到，奶蛙照常聊。不带 cookie、账号名。
+    const loginFailedSince = s?.bilibili?.loginFailedSince?.getTime?.();
+    r.push({
+      key: 'bilibili_login', bad: s ? Boolean(loginFailedSince) : null, grace: 0,
+      since: loginFailedSince,
+      text: (since) => `⚠ 奶蛙：B 站小号登录过期了（${when(since, now)} 起），AI 总结拿不到。照 docs/deploy.md 换一下 .env 里的 BILIBILI_COOKIE，再 docker compose restart bot`,
+      okText: () => '✓ 奶蛙：B 站小号又登录上了，AI 总结恢复了',
+    });
   }
   // 备份：一天半没有新的，或者最近一次的恢复演练失败。启动后给 30 分钟做第一次备份。
   if (seen.backups) {

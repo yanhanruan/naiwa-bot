@@ -7,10 +7,12 @@
 // - 查引用、下载、看图和重试一共最多 20 秒（7.1 节）：到点取消正在等的请求，不再开始下一步，迟到的结果不用；
 // - 看不了的（下载失败、超时、被审核拦下、模型出错……）留成“[图片]”，回复照常。
 // 日志只记张数、结果和耗时，不记地址、文件名和描述。
+// B 站视频也在这里挑（docs/bilibili-links-design.md 第 4 节），查完引用以后和看图同时读（src/videos/look.js）；看图关了也照常读。
 import { setTimeout as defaultSetTimeout, clearTimeout as defaultClearTimeout } from 'node:timers';
 import { downloadImage } from './download.js';
 import { QuoteReader } from '../quotes.js';
 import { silentLogger } from '../log.js';
+import { videosIn, refKey } from '../videos/refs.js';
 
 export const LOOK_DEFAULTS = {
   budgetMs: 20_000, // 查引用、下载、看图和重试一共最多等多久
@@ -55,10 +57,11 @@ export class RoundLooker {
    * @param {object} [options.logger]
    * @param {{setTimeout: Function, clearTimeout: Function}} [options.timers] 测试用假的计时器
    * @param {Function} [options.download] 测试用
+   * @param {import('../videos/look.js').VideoLooker|null} [options.videos] 读 B 站视频；null 表示不读（BILIBILI_LINKS=off）
    * 其余见 LOOK_DEFAULTS。
    */
   constructor({
-    brain = null, quotes = new QuoteReader(), logger = silentLogger,
+    brain = null, quotes = new QuoteReader(), logger = silentLogger, videos = null,
     timers = { setTimeout: defaultSetTimeout, clearTimeout: defaultClearTimeout }, download = downloadImage, ...options
   } = {}) {
     const given = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
@@ -68,6 +71,7 @@ export class RoundLooker {
     this.log = logger;
     this.timers = timers;
     this.download = download;
+    this.videos = videos;
   }
 
   // 奶蛙发出了一条：记下原文，有人引用时用。
@@ -85,15 +89,21 @@ export class RoundLooker {
    * @param {object} [args.groupContext] 群里最近的聊天（回看叫奶蛙之前自己发的图）
    * @param {(messageKey: string) => boolean} [args.isOwnMessage] 这条是不是奶蛙发的
    * @param {object} [args.log]
-   * @returns {Promise<Map<string, {images: Map<number, string>, quote: object|null, recentImages: string[]}>>}
-   *   按消息 key：这句里第几段的图的描述、引用的那条（见 QuoteReader.read，看过的图描述在 quote.images）、回看的图的描述
+   * @returns {Promise<Map<string, {images: Map<number, string>, quote: object|null, recentImages: string[],
+   *   videos: Map<number, object>, linkVideos: object[], nearbyVideos: object[]}>>}
+   *   按消息 key：这句里第几段的图的描述、引用的那条（见 QuoteReader.read，看过的图描述在 quote.images、视频在 quote.videos）、
+   *   回看的图的描述；第几段的卡片读到的视频、这句文字里的链接读到的视频、群里刚才在聊里的视频（只放在这一轮第一句）
    */
   async prepare({ conversationKey, items, members, client = null, groupContext = null, isOwnMessage = () => false, log = this.log }) {
-    const extras = new Map(items.map((item) => [item.message.key, { images: new Map(), quote: null, recentImages: [] }]));
+    const extras = new Map(items.map((item) => [item.message.key, {
+      images: new Map(), quote: null, recentImages: [], videos: new Map(), linkVideos: [], nearbyVideos: [],
+    }]));
+    const isGroup = items[0]?.message.conversation.kind === 'group';
     const hasQuote = items.some((item) => item.message.segments.some((s) => s.type === 'reply'));
     const hasImage = this.brain && items.some((item) => item.message.segments.some(isImage));
-    const lookBack = this.brain && groupContext && items[0]?.message.conversation.kind === 'group';
-    if (!hasQuote && !hasImage && !lookBack) return extras;
+    const lookBack = this.brain && groupContext && isGroup;
+    const hasVideo = this.videos && ((groupContext && isGroup) || items.some((item) => videosIn(item.message.segments).length));
+    if (!hasQuote && !hasImage && !lookBack && !hasVideo) return extras;
 
     const startedAt = Date.now();
     const controller = new AbortController();
@@ -109,7 +119,7 @@ export class RoundLooker {
       }, this.options.budgetMs);
     });
     const stats = { quotes: 0, quotesFound: 0, wanted: 0, described: 0, labeled: 0, overLimit: 0, failed: {} };
-    const work = this._work({ conversationKey, items, members, client, groupContext, isOwnMessage, extras, signal, deadline, stats, lookBack });
+    const work = this._work({ conversationKey, items, members, client, groupContext, isOwnMessage, extras, signal, deadline, stats, lookBack, log });
     try {
       await Promise.race([work, expired]);
     } catch (error) {
@@ -129,8 +139,7 @@ export class RoundLooker {
     return extras;
   }
 
-  async _work({ conversationKey, items, members, client, groupContext, isOwnMessage, extras, signal, deadline, stats, lookBack }) {
-    const fail = (reason) => { stats.failed[reason] = (stats.failed[reason] ?? 0) + 1; };
+  async _work({ conversationKey, items, members, client, groupContext, isOwnMessage, extras, signal, deadline, stats, lookBack, log }) {
 
     // 1. 引用：每句里的引用一起查。
     const quoted = await Promise.all(items.map(async (item) => {
@@ -145,7 +154,59 @@ export class RoundLooker {
       extras.get(item.message.key).quote = result;
       return { item, result };
     }));
-    if (signal.aborted || !this.brain) return;
+    if (signal.aborted) return;
+
+    // 2. 看图、读视频同时进行。
+    await Promise.all([
+      this.brain ? this._images({ conversationKey, items, members, groupContext, extras, quoted, signal, deadline, stats, lookBack }) : null,
+      this.videos ? this._videos({ conversationKey, items, groupContext, extras, quoted, signal, log }) : null,
+    ]);
+  }
+
+  /**
+   * 挑出这一轮要读的 B 站视频（docs/bilibili-links-design.md 第 4 节），交给 VideoLooker 读：
+   * 这一轮里的（从早到晚）→ 被引用的 → 群里刚才在聊里的（最近的在前；奶蛙本来就能看到的那一段）。
+   * 同一个视频只读一次；群里刚才在聊里的和前两处重复的不再放，那一段里读不到的也不退回标题（那一段里已经写着卡片标题）。
+   */
+  async _videos({ conversationKey, items, groupContext, extras, quoted, signal, log }) {
+    const wanted = [];
+    // 到点以后才回来的不用
+    const place = (put) => (video) => { if (!signal.aborted) put(video); };
+    for (const item of items) {
+      const extra = extras.get(item.message.key);
+      for (const v of videosIn(item.message.segments)) {
+        wanted.push(v.from === 'card'
+          ? { ref: v.ref, title: v.title, place: place((video) => extra.videos.set(v.index, video)) }
+          : { ref: v.ref, place: place((video) => extra.linkVideos.push(video)) });
+      }
+    }
+    for (const entry of quoted) {
+      if (entry?.result.status !== 'ok' || !entry.result.segments) continue;
+      const { quote } = extras.get(entry.item.message.key);
+      for (const v of videosIn(entry.result.segments)) {
+        wanted.push({ ref: v.ref, title: v.title, place: place((video) => { (quote.videos ??= []).push(video); }) });
+      }
+    }
+    const first = extras.get(items[0].message.key);
+    if (groupContext?.options.keepText && items[0].message.conversation.kind === 'group') {
+      const seen = new Set(wanted.map((w) => refKey(w.ref)));
+      const nearby = groupContext.recent(conversationKey, { beforeKey: items.at(-1).message.key, exclude: items.map((item) => item.message.key) });
+      for (const entry of nearby.reverse()) {
+        for (const part of entry.parts) {
+          for (const v of part.videos ?? []) {
+            const key = refKey(v.ref);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            wanted.push({ ref: v.ref, place: place((video) => first.nearbyVideos.push(video)) });
+          }
+        }
+      }
+    }
+    if (wanted.length) await this.videos.look(wanted, { signal, log });
+  }
+
+  async _images({ conversationKey, items, members, groupContext, extras, quoted, signal, deadline, stats, lookBack }) {
+    const fail = (reason) => { stats.failed[reason] = (stats.failed[reason] ?? 0) + 1; };
 
     // 2. 挑图：这一轮里的 → 引用的 → 回看的。place(描述) 把描述放回对应的位置。
     const wanted = [];

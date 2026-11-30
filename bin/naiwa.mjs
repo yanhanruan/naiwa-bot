@@ -256,8 +256,40 @@ async function ignore(fish, [sub, qq]) {
   await reportApply(fish, settings);
 }
 
+// naiwa bili <链接或BV号>：按奶蛙读视频的做法读一遍，打印它会看到的那一段（docs/bilibili-links-design.md 第 10 节）。
+// 只连 B 站，不调模型、不连数据库。读的过程（video.looked 等）打在 stderr。
+async function showBili(args) {
+  const { BilibiliAdapter, parseVideoRefs, loginCookieFrom } = await import('../src/adapters/bilibili.js');
+  const { VideoLooker } = await import('../src/videos/look.js');
+  const { createLogger } = await import('../src/log.js');
+  const refs = parseVideoRefs(args.join(' '));
+  if (!refs.length) {
+    console.error('用法：naiwa bili <B 站视频链接、b23 短链或 BV 号>');
+    process.exitCode = 1;
+    return;
+  }
+  const logger = createLogger({ format: 'pretty', write: (line) => console.error(line) });
+  // 配了 BILIBILI_COOKIE 就连 AI 总结一起读（cookie 不打印）
+  const bili = new BilibiliAdapter({
+    loginCookie: loginCookieFrom(process.env.BILIBILI_COOKIE),
+    onBlocked: () => console.error('B 站风控了，过一会儿再试'),
+    onLogin: ({ ok }) => { if (!ok) console.error('B 站小号登录过期了，拿不到 AI 总结（换 .env 里的 BILIBILI_COOKIE）'); },
+  });
+  if (!bili.hasLogin) console.error('没配 BILIBILI_COOKIE，不读 AI 总结');
+  const looker = new VideoLooker({ bili, logger });
+  const seen = [];
+  await looker.look(refs.map((ref) => ({ ref, place: (video) => seen.push(video) })), { log: logger });
+  if (!seen.length) {
+    console.error('没读到（原因见上面 video.looked 的 failed）');
+    process.exitCode = 1;
+    return;
+  }
+  for (const video of seen) console.log(JSON.stringify(video, null, 2));
+}
+
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
+  if (cmd === 'bili') return showBili(args); // 只连 B 站，不需要数据库
   if (!cmd || cmd === 'help' || !COMMANDS.has(cmd)) return run(null, cmd ?? 'help', args); // 看帮助不需要连数据库
   const db = await openStorage();
   try {
@@ -401,6 +433,7 @@ async function run(fish, cmd, args) {
   forget-person <key> --yes   删除这个人的数据（事实、原话、关系、代号、事件记录）；必须先停机器人。不加 --yes 只预览条数
   browse bilibili popular [n]  B站热门（只读）
   browse bilibili search <kw> [n]  B站搜索（只读）
+  bili <链接或BV号>            按奶蛙的做法读一个 B 站视频，打印它会看到的那一段（只连 B 站，不调模型）
 
 预留（以后奶蛙主动发东西时用，现在还没接上：不会真的发出去，批准记录和开关命令结束就没了）：
   act publish <文本>           发起一次发布，返回待批准的编号

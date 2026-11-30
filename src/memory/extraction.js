@@ -55,6 +55,8 @@ function segmentText(segment) {
       return '[引用了一条消息]';
     case 'image':
       return '[图片]'; // 看过的图带着模型写的描述，不是他说的话，提炼不看（设计稿 6.2 节）
+    case 'video':
+      return '[B站视频]'; // 读到的视频内容不是他说的话，提炼不看（docs/bilibili-links-design.md 6.4 节）
     case 'face':
       return typeof segment.name === 'string' && segment.name && [...segment.name].length <= 20
         ? `[QQ表情：${segment.name}]` : '[QQ表情]';

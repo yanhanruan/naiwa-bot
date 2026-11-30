@@ -102,6 +102,7 @@ npm run trace -- 群 <群号> QQ <号码> 14:05
 | 超过一天半没有新备份 / 最近的恢复演练失败 | 马上 |
 | 今天的花费到了上限 | 马上（零点自动恢复） |
 | DeepSeek 余额低于 ¥50（`ALERT_BALANCE_CNY`）/ 用完了 | 马上 |
+| B 站小号登录过期（AI 视频总结拿不到，奶蛙照常聊） | 马上 |
 
 - **Bark**：iPhone 上装 Bark App，App 首页显示的推送地址整个贴进 `.env` 的 `ALERT_BARK_URL`，然后 `docker compose up -d alert`。
 - **试一下两路通不通**：
@@ -111,6 +112,22 @@ npm run trace -- 群 <群号> QQ <号码> 14:05
 - QQ 小号掉线时 QQ 那一路发不出去，靠 Bark。
 - Docker Desktop 没开、Mac 睡眠时没有提醒；醒来以后 trace 会显示“这段时间没有记录”。
 - 提醒的话里没有群号、QQ 号和聊天内容。发没发出去记在 `logs/alert-*.jsonl`，提醒状态在 `logs/alert-state.json`。
+
+### B 站小号的 cookie：怎么拿、怎么换
+
+奶蛙用一个 B 站小号的登录 cookie 拿 AI 视频总结（`docs/bilibili-links-design.md` 第 13 节）。`SESSDATA` 大约一个月过期，过期了会收到“B 站小号登录过期了”的提醒。
+
+1. 用电脑浏览器打开 bilibili.com，登录**小号**（别用主号）。
+2. 按 F12 打开开发者工具 → “应用”（Application）→ 左边“Cookie” → `https://www.bilibili.com` → 找到 `SESSDATA` 这一行，复制它的值。
+3. 改 `.env`（主工作区的那一份）：`BILIBILI_COOKIE="SESSDATA=刚才复制的值"`，带引号。
+4. 重启奶蛙：
+   ```bash
+   docker compose restart bot
+   ```
+5. 看日志里有 `bilibili.login_ok` 就好了；之后提醒服务会说“B 站小号又登录上了”。
+
+- 这一串等于小号的登录凭证：别发给别人、别截图、别提交；在浏览器里点“退出登录”会让它立刻失效，换的时候直接关掉标签页就行。
+- 不想用了：删掉 `.env` 里这一行再重启，奶蛙就不拿总结了，其余照旧。
 
 ## 6. 演练清单
 

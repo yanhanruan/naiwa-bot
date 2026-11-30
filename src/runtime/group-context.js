@@ -8,6 +8,8 @@
 //   不记内容，也不放进提示（GROUP_CONTEXT=off），引用照常判断。
 
 import { faceLabel, contentLabel } from '../message.js';
+import { cardVideo, shareText } from '../videos/refs.js';
+import { parseVideoRefs } from '../adapters/bilibili.js';
 
 export const GROUP_CONTEXT_DEFAULTS = {
   maxEntries: 20, // 放进提示最多几条
@@ -30,21 +32,28 @@ function cut(text, max) {
 
 // 把一条入站消息拆成可显示的几段；@ 的人先只记 key，显示时再换成代号。
 // 图片另外记下消息段里的地址、文件名、说明（不下载），给“叫奶蛙之前自己发的图”用（看懂图片设计稿第 3 节）。
+// B 站视频另外记下视频号（videos），给“群里刚才在聊里的视频”用；B 站卡片显示成“[B站分享：卡片标题]”
+// （docs/bilibili-links-design.md 第 4 节）。
 function partsOf(message) {
   return message.segments.map((s) => {
     switch (s.type) {
-      case 'text':
-        return { type: 'text', text: s.text };
+      case 'text': {
+        const refs = parseVideoRefs(s.text);
+        return refs.length ? { type: 'text', text: s.text, videos: refs.map((ref) => ({ ref })) } : { type: 'text', text: s.text };
+      }
       case 'mention':
         if (s.target === 'all') return { type: 'text', text: '@全体成员' };
         if (s.userId === message.account.id) return { type: 'self' };
         return { type: 'mention', userKey: s.userKey };
       case 'reply':
         return { type: 'text', text: '[引用了一条消息]' };
-      case 'opaque':
+      case 'opaque': {
         if (s.sourceType === 'image') return { type: 'text', text: '[图片]', image: s.invalid ? null : s.data };
         if (s.sourceType === 'face') return { type: 'text', text: faceLabel(s) };
+        const card = cardVideo(s);
+        if (card) return { type: 'text', text: shareText(card), videos: [{ ref: card.ref }] };
         return { type: 'text', text: contentLabel(s.sourceType) }; // [聊天记录]、[视频]……认不出的是[其他内容]
+      }
       default:
         return { type: 'text', text: '[其他内容]' };
     }

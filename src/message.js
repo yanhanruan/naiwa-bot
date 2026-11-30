@@ -1,4 +1,5 @@
 import { faceName } from './qq-faces.js';
+import { cardVideo, shareText } from './videos/refs.js';
 
 /**
  * 入站消息契约 v1。结构化消息与旧 EventStore 的审计事件是不同对象。
@@ -78,10 +79,12 @@ export function quotedText(segments, { aliasOf, accountId }) {
         return `@${aliasOf(s.userKey) ?? '某人'}`;
       case 'reply':
         return '[引用了一条消息]';
-      case 'opaque':
+      case 'opaque': {
         if (s.sourceType === 'image') return '[图片]';
         if (s.sourceType === 'face') return faceLabel(s);
-        return contentLabel(s.sourceType);
+        const card = cardVideo(s); // B 站卡片写成“[B站分享：标题]”
+        return card ? shareText(card) : contentLabel(s.sourceType);
+      }
       default:
         return '[其他内容]';
     }
@@ -101,6 +104,7 @@ function replyForModel(segment, message, aliasOf, quote) {
     : quotedText(quote.segments ?? [], { aliasOf, accountId: message.account.id });
   if (text) out.text = text;
   if (quote.images?.length) out.images = quote.images;
+  if (quote.videos?.length) out.videos = quote.videos;
   return out;
 }
 
@@ -120,6 +124,9 @@ function segmentForModel(segment, index, message, aliasOf, extra) {
       // 看过的图写成描述；小黄脸查表写名字；其余（没看、没看成的图，语音、视频……）仍是“未解析”。
       const description = segment.sourceType === 'image' ? extra?.images?.get(index) : undefined;
       if (description) return { type: 'image', description };
+      // 读到的 B 站卡片写成视频（docs/bilibili-links-design.md 6.1 节）
+      const video = extra?.videos?.get(index);
+      if (video) return video;
       if (segment.sourceType === 'face' && !segment.invalid) {
         const name = faceName(segment.data?.id);
         return name ? { type: 'face', name } : { type: 'face' };
@@ -134,8 +141,10 @@ function segmentForModel(segment, index, message, aliasOf, extra) {
 /**
  * @param {InboundMessage} message
  * @param {(userKey: string) => string} aliasOf 本会话的代号簿，见 createAliasBook()
- * @param {{images?: Map<number, string>, quote?: object|null, recentImages?: string[]}} [extra]
- *   查引用、看图的结果（见 src/images/look.js）：第几段的图的描述、引用的那条、叫奶蛙之前自己发的图的描述
+ * @param {{images?: Map<number, string>, quote?: object|null, recentImages?: string[],
+ *   videos?: Map<number, object>, linkVideos?: object[], nearbyVideos?: object[]}} [extra]
+ *   查引用、看图、读视频的结果（见 src/images/look.js）：第几段的图的描述、引用的那条、叫奶蛙之前自己发的图的描述，
+ *   第几段的卡片读到的视频、文字里的链接读到的视频、群里刚才在聊里的视频
  */
 export function messageForModel(message, aliasOf, extra = null) {
   if (typeof aliasOf !== 'function') throw new TypeError('messageForModel: aliasOf is required');
@@ -145,6 +154,8 @@ export function messageForModel(message, aliasOf, extra = null) {
     segments: message.segments.map((segment, index) => segmentForModel(segment, index, message, aliasOf, extra)),
   };
   if (extra?.recentImages?.length) envelope.recentImages = extra.recentImages;
+  if (extra?.linkVideos?.length) envelope.videos = extra.linkVideos; // 这句文字里的 B 站链接读到的视频
+  if (extra?.nearbyVideos?.length) envelope.nearbyVideos = extra.nearbyVideos; // 群里刚才在聊里的视频
   return JSON.stringify(envelope);
 }
 

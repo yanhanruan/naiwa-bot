@@ -146,6 +146,27 @@ for (const { name, open } of backends) {
     assert.equal((await readStatus(db, { tenantId })).state, 'running');
   });
 
+  test(`[${name}] B 站登录失效：记下从什么时候开始，再失效不改时间；重启不清；好了清空`, async () => {
+    const db = await open();
+    const tenantId = tenant();
+    const settings = new Settings({ db, tenantId });
+    const status = new BotStatus({ db, tenantId, settings, beatMs: 60_000 });
+    await status.start({});
+    assert.equal((await readStatus(db, { tenantId })).bilibili.loginFailedSince, null);
+    await status.noteBilibiliLogin(false);
+    const since = (await readStatus(db, { tenantId })).bilibili.loginFailedSince;
+    assert.ok(since instanceof Date);
+    await db.query("UPDATE bot_status SET bilibili_login_failed_since = now() - interval '1 hour' WHERE tenant_id = $1", [tenantId]);
+    await status.noteBilibiliLogin(false);
+    const kept = (await readStatus(db, { tenantId })).bilibili.loginFailedSince;
+    assert.ok(kept < since, '已经记着就不改时间');
+    await status.beat();
+    await new BotStatus({ db, tenantId, settings, beatMs: 60_000 }).start({});
+    assert.deepEqual((await readStatus(db, { tenantId })).bilibili.loginFailedSince, kept, '心跳、重启都不清');
+    await status.noteBilibiliLogin(true);
+    assert.equal((await readStatus(db, { tenantId })).bilibili.loginFailedSince, null);
+  });
+
   test(`[${name}] 改完设置等奶蛙读到：在跑就等下一次心跳；没在跑直接说没在跑；在跑但一直没读到说还没读到`, async () => {
     const db = await open();
     const tenantId = tenant();

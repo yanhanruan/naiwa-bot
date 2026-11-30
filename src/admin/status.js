@@ -84,6 +84,22 @@ export class BotStatus {
     this.lastReplyAt = new Date();
   }
 
+  /**
+   * B 站小号登录状态变了（docs/bilibili-links-design.md 13.4 节）：失效时记下从什么时候开始（已经记着就不改），好了清空。
+   * 变了才调、很少，所以直接写，不等心跳。重启不清：等启动时的检查来更新。写失败只记日志。
+   */
+  async noteBilibiliLogin(ok) {
+    try {
+      await this.db.query(
+        `UPDATE bot_status SET bilibili_login_failed_since = CASE WHEN $2 THEN NULL
+           ELSE COALESCE(bilibili_login_failed_since, now()) END WHERE tenant_id = $1`,
+        [this.tenantId, ok],
+      );
+    } catch (error) {
+      this.log.warn('status.bilibili_login_failed', { msg: '记 B 站登录状态失败', error });
+    }
+  }
+
   // 读一遍设置，写一次心跳。各自失败只记日志：读设置失败就继续用上一次的值，settings_read_at 不往前走。
   async beat() {
     if (this.beating) return this.beating; // 上一次还没写完（数据库慢）就不叠着写
@@ -154,6 +170,7 @@ export async function readStatus(db, { tenantId = 'default', aliveMs = STATUS_DE
     lastMessageAgo: ago(row.last_message_at),
     lastReplyAgo: ago(row.last_reply_at),
     settingsReadAt: at(row.settings_read_at),
+    bilibili: { loginFailedSince: at(row.bilibili_login_failed_since) },
   };
 }
 

@@ -261,6 +261,18 @@ test('提醒：备份、花费上限、余额', () => {
   assert.deepEqual(texts(r), ['✓ 奶蛙：DeepSeek 余额恢复到 ¥200.00']); // 充值以后只说一句
 });
 
+test('提醒：B 站小号登录过期马上说一次（从失效的时候算），好了再说一声；话里不带 cookie', () => {
+  const failed = bot({ bilibili: { loginFailedSince: new Date(NOW - 10 * MIN) } });
+  let r = run({}, { bot: failed }, NOW);
+  assert.deepEqual(texts(r), ['⚠ 奶蛙：B 站小号登录过期了（14:50 起），AI 总结拿不到。照 docs/deploy.md 换一下 .env 里的 BILIBILI_COOKIE，再 docker compose restart bot']);
+  markSent(r.state, r.messages);
+  assert.deepEqual(run(r.state, { bot: failed }, NOW + 5 * MIN).messages, []);
+  r = run(r.state, { bot: bot({ bilibili: { loginFailedSince: null } }) }, NOW + 10 * MIN);
+  assert.deepEqual(texts(r), ['✓ 奶蛙：B 站小号又登录上了，AI 总结恢复了']);
+  assert.ok(r.state.bilibili_login === undefined);
+  assert.ok(run({}, { bot: null }, NOW).state.bilibili_login === undefined, '数据库连不上时这一项不动');
+});
+
 test('提醒：Bark 地址只取到 key', () => {
   assert.equal(barkEndpoint('https://api.day.app/AbC123/这里改成你自己的推送内容'), 'https://api.day.app/AbC123');
   assert.equal(barkEndpoint('https://api.day.app/AbC123/'), 'https://api.day.app/AbC123');

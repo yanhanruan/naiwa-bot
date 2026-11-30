@@ -26,6 +26,10 @@
 // 看懂图片、引用带原文（见 docs/image-understanding-design.md）：
 //   IMAGE_UNDERSTANDING      off 不看图（图片都按“[图片]”处理），默认看；引用带原文不受影响
 //   IMAGE_MODEL              看图用的模型，默认 deepseek-flash（只有它能看图）
+// 看懂 B 站视频链接（见 docs/bilibili-links-design.md）：
+//   BILIBILI_LINKS           off 不读 B 站视频（B 站卡片照旧是“[卡片]”），默认读
+//   BILIBILI_COOKIE          B 站小号的登录 cookie（"SESSDATA=…"），只用来拿 AI 视频总结；没配就不拿，其余照旧。
+//                            登录过期时记进运行状态，提醒服务会提醒换（13.4 节）。不打印、不进日志
 // 运行锁：同一个数据库同时只能有一个机器人在跑；运行中 forget-person 会被拒绝（见 src/storage/run-lock.js）。
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,6 +49,8 @@ import { acquireRunLock } from '../src/storage/run-lock.js';
 import { Participation } from '../src/runtime/participation.js';
 import { GroupContext } from '../src/runtime/group-context.js';
 import { RoundLooker } from '../src/images/look.js';
+import { BilibiliAdapter, loginCookieFrom } from '../src/adapters/bilibili.js';
+import { VideoLooker } from '../src/videos/look.js';
 import { createQQHandler } from '../src/qq-handler.js';
 import { loadMoodTexts } from '../src/mood/prompt.js';
 import { loggerFromEnv } from '../src/log.js';
@@ -107,6 +113,14 @@ const botNames = listFromEnv('BOT_NAMES').length ? listFromEnv('BOT_NAMES') : ['
 const groupContextOn = !/^(off|false|0|no)$/i.test(process.env.GROUP_CONTEXT ?? '');
 const imageUnderstanding = !/^(off|false|0|no)$/i.test(process.env.IMAGE_UNDERSTANDING ?? '');
 const imageModel = process.env.IMAGE_MODEL?.trim() || 'deepseek-flash';
+const bilibiliLinks = !/^(off|false|0|no)$/i.test(process.env.BILIBILI_LINKS ?? '');
+let bilibiliCookie = '';
+try {
+  bilibiliCookie = loginCookieFrom(process.env.BILIBILI_COOKIE);
+} catch (error) {
+  console.error(error.message); // 报错里不带 cookie 的值
+  process.exit(1);
+}
 if (reasoningEffort && !/^[a-z]+$/.test(reasoningEffort)) {
   console.error('DEEPSEEK_REASONING_EFFORT 只能是小写字母组成的强度名，例如 none、low、high');
   process.exit(1);
@@ -228,8 +242,24 @@ const sentMessageKeys = await inbox.recentSentMessages();
 
 // 看图：flash，不联网、不思考，最多写 150 字；一次最多 20 秒（和查引用、下载共用，见 src/images/look.js）。
 // 花费记在同一本账上，计入每日上限；另外按会话限速（和回复一样的次数，分开计）。
+// B 站读取层：整个进程只建这一个，“看懂 B 站视频链接”和“自己逛 B 站”共用，被风控后的熔断和同时 3 个请求的限流才是共享的。
+// 小号的登录 cookie 只在 AI 总结、字幕上带；登录状态变了记进运行状态（提醒服务读它），日志只记一次。
+const bilibili = new BilibiliAdapter({
+  loginCookie: bilibiliCookie,
+  onBlocked: ({ retryAt, reason }) => log.warn('bilibili.blocked', { msg: 'B 站风控，先停一会儿', reason, retryAt: new Date(retryAt).toISOString() }),
+  onLogin: ({ ok }) => {
+    if (ok) log.info('bilibili.login_ok', { msg: 'B 站小号登录正常' });
+    else log.warn('bilibili.login_failed', { msg: 'B 站小号登录过期了，AI 总结拿不到；换 .env 里的 BILIBILI_COOKIE 再重启' });
+    void status.noteBilibiliLogin(ok);
+  },
+});
+// 启动时查一次登录（不等它）；没配 cookie 就清掉以前记的“登录过期”。
+if (bilibili.hasLogin) {
+  bilibili.checkLogin().catch((error) => log.warn('bilibili.login_check_failed', { msg: '启动时查 B 站登录没查成，等第一次拿总结再说', error }));
+} else void status.noteBilibiliLogin(true);
 const looker = new RoundLooker({
   logger: log,
+  videos: bilibiliLinks ? new VideoLooker({ bili: bilibili, logger: log }) : null,
   brain: imageUnderstanding ? new DeepSeekBrain({
     apiKey, model: imageModel, webSearch: false, reasoningEffort: 'none', maxOutputTokens: 300,
     deadlineMs: 20_000, firstAttemptMs: 15_000, logger: log, dailyBudgetCny, ledger,
@@ -298,7 +328,8 @@ log.info('bot.started', {
   msg: `${fish.character.name} 醒来`, version: code.commit ?? undefined, model, webSearch, reasoningEffort, storage: 'PostgreSQL', recordFile: recordFile || undefined,
   dailyBudgetCny: settings.dailyBudgetCny || '不限', ratePerMinute: ratePerMinute || '不限', ratePerHour: ratePerHour || '不限',
   memoryExtraction, memoryModel: memoryExtraction ? memoryModel : undefined,
-  imageUnderstanding, imageModel: imageUnderstanding ? imageModel : undefined,
+  imageUnderstanding, imageModel: imageUnderstanding ? imageModel : undefined, bilibiliLinks,
+  bilibiliSummary: bilibiliLinks && bilibili.hasLogin,
   memoryQuietMs: memoryExtraction ? memoryQuietMs : undefined,
   botNames, ignoreQQ: settings.values.ignoreQQ.length || undefined, groupContext: groupContextOn,
 });
