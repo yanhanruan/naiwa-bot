@@ -8,6 +8,7 @@ import {
 import { createQQHandler, NOTICES } from '../src/qq-handler.js';
 import { Mood } from '../src/mood/mood.js';
 import { MOOD_TAG_RULE } from '../src/mood/prompt.js';
+import { BrowseStore } from '../src/browse/notes.js';
 import { openFish, testDb, closeTestDb, captureLogger, waitFor, replyToEveryone, INSTANT_ROUNDS } from './helpers.js';
 
 after(closeTestDb);
@@ -521,6 +522,46 @@ test('心情：不是平常时，说明书里人设后面放这一档的说法�
   await h.handle(event({ message_id: 2, group_id: 201 }));
   assert.ok(!h.requests[1][0].content.includes(MOOD_TAG_RULE));
   assert.ok(!h.requests[1][0].content.includes('## 现在的心情'));
+});
+
+test('见闻：没提过的放进说明书；[见闻 n] 不发出去、不进原话表，发出去以后记成在这个群提过', async (t) => {
+  const outputs = ['[回 u1]\n猫都这样，我昨天刚刷到一只偷吃的\n[见闻 1]\n[见闻 7]', '[见闻 1]', '[回 u1]\n好'];
+  const prompts = [];
+  const brain = { chat: async (messages) => { prompts.push(messages[0].content); return outputs[prompts.length - 1]; } };
+  const h = await setup(t, { brain });
+  const clock = { t: new Date('2026-11-12T00:00:00Z') };
+  const browse = new BrowseStore({ db: h.fish.db, tenantId: h.fish.tenantId, now: () => clock.t });
+  const note = await browse.write({
+    videoKey: 'bilibili:video:BV1cat', url: 'https://www.bilibili.com/video/BV1cat', title: '橘猫偷吃', upName: '某 UP',
+    source: 'popular', what: '橘猫半夜偷吃冻干被拍到', feel: '被抓包还装睡', mood: '无', day: '2026-11-11', seenAt: new Date('2026-11-11T10:00:00Z'),
+  });
+  const handle = h.another({ browse });
+  await handle(event({ message_id: 1, message: '我家猫又推杯子了' }));
+  assert.ok(prompts[0].includes('## 你最近在 B 站刷到的'));
+  assert.ok(prompts[0].includes('- 见闻 1（昨天傍晚）讲的是：橘猫半夜偷吃冻干被拍到｜你当时觉得：被抓包还装睡｜UP：某 UP｜https://www.bilibili.com/video/BV1cat'));
+  assert.deepEqual(h.sent.map((s) => s.message), [[{ type: 'text', data: { text: '猫都这样，我昨天刚刷到一只偷吃的' } }]]);
+  const { rows } = await h.fish.db.query("SELECT content FROM conversation_turns WHERE tenant_id = $1 AND role = 'assistant'", [h.fish.tenantId]);
+  assert.deepEqual(rows.map((r) => r.content), ['猫都这样，我昨天刚刷到一只偷吃的']);
+  const [stored] = await browse.alive();
+  assert.deepEqual(Object.keys(stored.mentionedIn), ['qq:group:200'], '没给过的编号（7）不算');
+
+  // 30 分钟内还给，标“刚提过”；只写了见闻那一行就当不回复。
+  await handle(event({ message_id: 2, message: '链接呢' }));
+  assert.ok(prompts[1].includes('你刚在这里提过'));
+  assert.equal(h.sent.length, 1, '只写了见闻那一行：不发、不报错');
+  // 过了 30 分钟，这个群不再给；别的群照给。
+  clock.t = new Date('2026-11-12T01:00:00Z');
+  await handle(event({ message_id: 3, group_id: 201, message: '在干嘛' }));
+  assert.ok(prompts[2].includes(note.url));
+  clock.t = new Date('2026-11-12T02:00:00Z');
+  await h.another({ browse, brain: { chat: async (messages) => { prompts.push(messages[0].content); return '[回 u1]\n嗯'; } } })(event({ message_id: 4, message: '猫' }));
+  assert.ok(!prompts[3].includes('## 你最近在 B 站刷到的'), '这个群提过了，不再给');
+});
+
+test('见闻：不用见闻时说明书里没有这一段', async (t) => {
+  const h = await setup(t);
+  await h.handle(event({ message_id: 1 }));
+  assert.ok(!h.requests[0][0].content.includes('你最近在 B 站刷到的'));
 });
 
 test('重启后记得之前的对话：短期历史和代号都存在数据库里', async (t) => {

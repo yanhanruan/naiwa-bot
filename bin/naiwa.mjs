@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fileURLToPath } from 'node:url';
 import { Fish, MOOD_LEVELS, moodName } from '../src/index.js';
 import { openStorage } from '../src/storage/index.js';
 import { acquireRunLock } from '../src/storage/run-lock.js';
@@ -8,6 +9,12 @@ import { parsePersonKey, placeOf } from '../src/memory/place.js';
 import { Settings, SettingsError, GROUP_MODES, SETTING_DEFAULTS } from '../src/admin/settings.js';
 import { readStatus, waitForApply, STATUS_DEFAULTS } from '../src/admin/status.js';
 import { ModelUsageLedger } from '../src/model/usage-ledger.js';
+import { DeepSeekBrain } from '../src/model/brain.js';
+import { moodDay } from '../src/mood/mood.js';
+import { BrowseStore } from '../src/browse/notes.js';
+import { BrowseTrip } from '../src/browse/trip.js';
+import { slotTimes } from '../src/browse/schedule.js';
+import { loadBrowseConfig } from '../src/browse/config.js';
 
 // CLI 是运维工具。查看事实不按地方隔离，能看到全部；聊天流程只能经 FactStore.inView 读。
 
@@ -164,6 +171,10 @@ async function showStatus(fish) {
   }
   console.log(`  心情：今天基调 ${moodName(m.base)}（${m.manual ? '手动改的' : '早上抽的'}），现在 ${moodName(m.level)}`);
   console.log(`  今天花费：${yuan(today.costCny)} / 上限 ${budgetText(v.dailyBudgetCny)}`);
+  const browse = new BrowseStore({ db: fish.db, tenantId: fish.tenantId });
+  const day = moodDay(Date.now());
+  const [trips, notes] = await Promise.all([browse.tripsOn(day), browse.alive()]);
+  console.log(`  逛 B 站：今天逛了 ${trips.length} 次，攒了 ${notes.filter((n) => n.day === day).length} 条见闻（没到期的一共 ${notes.length} 条）`);
   console.log(`  设置：${settingsSummary(v)}`);
   if (v.problems.length) console.log(`  注意：数据库里这几项设置的值不对，按默认值算：${v.problems.join('、')}`);
 }
@@ -287,6 +298,73 @@ async function showBili(args) {
   for (const video of seen) console.log(JSON.stringify(video, null, 2));
 }
 
+// 逛 B 站（docs/bilibili-browse-design.md 第 7.4 节）。
+const TRIP_OUTCOMES = { ok: '逛完了', budget: '快到花费上限，没逛', blocked: '被 B 站风控，收工', stopped: '关机时停下了，不补', failed: '出错了' };
+const browseConfigPath = () => process.env.FISH_BROWSE_CONFIG ?? fileURLToPath(new URL('../persona/bilibili.md', import.meta.url));
+
+async function browse(fish, [sub, id]) {
+  const store = new BrowseStore({ db: fish.db, tenantId: fish.tenantId });
+  const config = loadBrowseConfig(browseConfigPath());
+  if (sub === 'forget') {
+    if (!/^\d+$/.test(id ?? '')) throw new SettingsError('用法：naiwa browse forget <见闻编号>');
+    console.log(await store.forget(Number(id)) ? `已删除见闻 ${id}。` : `没有编号为 ${id} 的见闻。`);
+    return;
+  }
+  if (sub === 'now') {
+    if (!process.env.DEEPSEEK_API_KEY) throw new SettingsError('缺少 DEEPSEEK_API_KEY（用 npm run naiwa -- browse now 读 .env）');
+    const { BilibiliAdapter, loginCookieFrom } = await import('../src/adapters/bilibili.js');
+    // 配了 BILIBILI_COOKIE 就读 AI 总结、字幕（cookie 不打印）
+    const bili = new BilibiliAdapter({
+      loginCookie: loginCookieFrom(process.env.BILIBILI_COOKIE),
+      onBlocked: () => console.error('B 站风控了，这一次收工'),
+      onLogin: ({ ok }) => { if (!ok) console.error('B 站小号登录过期了，拿不到 AI 总结和字幕（换 .env 里的 BILIBILI_COOKIE）'); },
+    });
+    if (!bili.hasLogin) console.error('没配 BILIBILI_COOKIE，不读 AI 总结和字幕');
+    const settings = new Settings({ db: fish.db, tenantId: fish.tenantId });
+    await settings.refresh();
+    const ledger = new ModelUsageLedger({ db: fish.db, tenantId: fish.tenantId });
+    const dailyBudgetCny = () => settings.dailyBudgetCny;
+    const trip = new BrowseTrip({
+      adapter: bili, store, config, mood: fish.mood, ledger, dailyBudgetCny,
+      brain: new DeepSeekBrain({
+        apiKey: process.env.DEEPSEEK_API_KEY, model: process.env.BROWSE_MODEL?.trim() || 'deepseek-flash',
+        webSearch: false, reasoningEffort: 'none', dailyBudgetCny, ledger,
+      }),
+    });
+    // 按真人的节奏看，要十几、二十分钟。Ctrl-C：停在这儿，记一笔再退出。
+    console.log('开始逛（按真人的节奏，大约十几、二十分钟；Ctrl-C 停下）……');
+    process.once('SIGINT', () => trip.stop());
+    const startedAt = Date.now();
+    const r = await trip.run({ count: config.slots[0]?.count ?? 3 });
+    const dropped = Object.entries(r.dropped ?? {}).map(([k, n]) => `${k} ${n}`).join('、');
+    const read = r.looked ? `，其中 ${r.summaries} 条有 AI 总结、${r.subtitles} 条用了字幕` : '';
+    console.log(`${TRIP_OUTCOMES[r.outcome] ?? r.outcome}：看了 ${r.looked} 条${read}，记下 ${r.written} 条${dropped ? `（没记：${dropped}）` : ''}，用了 ${Math.round((Date.now() - startedAt) / 60_000)} 分钟。`);
+    return;
+  }
+  if (sub) throw new SettingsError('用法：naiwa browse 看今天逛了没有和最近的见闻；naiwa browse now 马上逛一次；naiwa browse forget <编号> 删一条见闻');
+  for (const warning of config.warnings) console.log(`注意：persona/bilibili.md ${warning}`);
+  const now = new Date();
+  const day = moodDay(now.getTime());
+  const trips = await store.tripsOn(day);
+  console.log(`今天（${day}）的作息：`);
+  for (const s of slotTimes({ tenantId: fish.tenantId, day, slots: config.slots })) {
+    const trip = trips.find((t) => t.slot === s.slot);
+    const state = trip ? `${TRIP_OUTCOMES[trip.outcome] ?? '正在逛或中途断了'}，看了 ${trip.looked} 条，记下 ${trip.written} 条`
+      : now < s.at ? '还没到' : now < s.end ? '马上逛' : '错过了';
+    console.log(`  ${beijingTime(s.at)}（看 ${s.count} 条）：${state}`);
+  }
+  const manual = trips.filter((t) => t.slot === null);
+  if (manual.length) console.log(`  手动逛了 ${manual.length} 次，记下 ${manual.reduce((n, t) => n + t.written, 0)} 条`);
+  const notes = await store.alive();
+  console.log(notes.length ? `没到期的见闻 ${notes.length} 条（新的在前）：` : '还没有见闻。');
+  for (const n of notes) {
+    const places = Object.keys(n.mentionedIn).length;
+    console.log(`  #${n.id} ${beijingTime(n.seenAt)} ${n.source}｜${n.title}`);
+    console.log(`      讲的是：${n.what}｜感想：${n.feel}｜${n.mood}${n.moodCounted ? '（挪过心情）' : ''}`);
+    console.log(`      ${n.url}｜提过 ${places} 个地方｜${beijingTime(n.expiresAt)} 删除`);
+  }
+}
+
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
   if (cmd === 'bili') return showBili(args); // 只连 B 站，不需要数据库
@@ -385,32 +463,9 @@ async function run(fish, cmd, args) {
     case 'proactive-off':
       out({ proactiveEnabled: fish.policy.setProactiveEnabled(false) });
       break;
-    case 'browse': {
-      const [platform, sub, ...rest] = args;
-      if (platform !== 'bilibili') {
-        console.error('目前只支持：naiwa browse bilibili popular [条数] / naiwa browse bilibili search <关键词> [条数]');
-        process.exitCode = 1;
-        return;
-      }
-      const { BilibiliAdapter } = await import('../src/adapters/bilibili.js');
-      const adapter = new BilibiliAdapter();
-      let items;
-      if (sub === 'popular') {
-        items = await adapter.popular({ ps: Number(rest[0]) || 5 });
-      } else if (sub === 'search') {
-        const kw = rest.slice(0, -1).join(' ') || rest[0];
-        const ps = Number(rest[rest.length - 1]) || 5;
-        items = await adapter.search(kw, { pageSize: ps });
-      } else {
-        console.error('用法：naiwa browse bilibili popular [条数] 或 naiwa browse bilibili search <关键词> [条数]');
-        process.exitCode = 1;
-        return;
-      }
-      const evs = await fish.ingestContent(items);
-      console.log(`已摄取 ${items.length} 条 B站内容（event ${evs.length} 条）：`);
-      for (const it of items) console.log(`- ${it.title} ｜ UP: ${it.author} ｜ 播放 ${it.stats.view}`);
+    case 'browse':
+      await browse(fish, args);
       break;
-    }
     default:
       if (cmd !== 'help') {
         console.error(`没有这个命令：${cmd}`);
@@ -431,9 +486,10 @@ async function run(fish, cmd, args) {
   facts <QQ 号或群号>          列出奶蛙记下的事：内容、出自哪里、原话、什么时候删除（--json 输出原始数据）
   fact-forget <编号>           删除一条事实
   forget-person <key> --yes   删除这个人的数据（事实、原话、关系、代号、事件记录）；必须先停机器人。不加 --yes 只预览条数
-  browse bilibili popular [n]  B站热门（只读）
-  browse bilibili search <kw> [n]  B站搜索（只读）
   bili <链接或BV号>            按奶蛙的做法读一个 B 站视频，打印它会看到的那一段（只连 B 站，不调模型）
+  browse                      逛 B 站：今天几点逛、逛了没有，没到期的见闻
+  browse now                  马上逛一次（不占今天的作息，要 DEEPSEEK_API_KEY）
+  browse forget <编号>         删除一条见闻
 
 预留（以后奶蛙主动发东西时用，现在还没接上：不会真的发出去，批准记录和开关命令结束就没了）：
   act publish <文本>           发起一次发布，返回待批准的编号

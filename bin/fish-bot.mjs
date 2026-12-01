@@ -30,6 +30,9 @@
 //   BILIBILI_LINKS           off 不读 B 站视频（B 站卡片照旧是“[卡片]”），默认读
 //   BILIBILI_COOKIE          B 站小号的登录 cookie（"SESSDATA=…"），只用来拿 AI 视频总结；没配就不拿，其余照旧。
 //                            登录过期时记进运行状态，提醒服务会提醒换（13.4 节）。不打印、不进日志
+// 奶蛙自己逛 B 站（见 docs/bilibili-browse-design.md）：作息和口味在 persona/bilibili.md。
+//   BROWSE                   off 不逛（回复时也不放见闻），默认开启
+//   BROWSE_MODEL             看视频资料、写见闻用的模型，默认 deepseek-flash
 // 运行锁：同一个数据库同时只能有一个机器人在跑；运行中 forget-person 会被拒绝（见 src/storage/run-lock.js）。
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +59,10 @@ import { loadMoodTexts } from '../src/mood/prompt.js';
 import { loggerFromEnv } from '../src/log.js';
 import { Settings } from '../src/admin/settings.js';
 import { BotStatus, codeInfo } from '../src/admin/status.js';
+import { BrowseStore } from '../src/browse/notes.js';
+import { BrowseTrip } from '../src/browse/trip.js';
+import { BrowseSchedule } from '../src/browse/schedule.js';
+import { loadBrowseConfig } from '../src/browse/config.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
@@ -121,6 +128,8 @@ try {
   console.error(error.message); // 报错里不带 cookie 的值
   process.exit(1);
 }
+const browseOn = !/^(off|false|0|no)$/i.test(process.env.BROWSE ?? '');
+const browseModel = process.env.BROWSE_MODEL?.trim() || 'deepseek-flash';
 if (reasoningEffort && !/^[a-z]+$/.test(reasoningEffort)) {
   console.error('DEEPSEEK_REASONING_EFFORT 只能是小写字母组成的强度名，例如 none、low、high');
   process.exit(1);
@@ -131,6 +140,8 @@ const socialRulesPath = process.env.FISH_SOCIAL_RULES ?? join(root, 'persona', '
 const socialRules = existsSync(socialRulesPath) ? readFileSync(socialRulesPath, 'utf8') : '';
 // 每一档心情的说法和口癖（Module 8）：persona/moods/<档>.md，平常没有文件。
 const moodTexts = loadMoodTexts(process.env.FISH_MOODS_DIR ?? join(root, 'persona', 'moods'));
+// 逛 B 站的作息和口味（persona/bilibili.md）：改文件、重启生效。
+const browseConfig = loadBrowseConfig(process.env.FISH_BROWSE_CONFIG ?? join(root, 'persona', 'bilibili.md'));
 // 连不上数据库会直接抛错退出，不会以空记忆启动。迁移等拿到运行锁以后再跑（见下）。
 const db = await openStorage({ migrateOnOpen: false });
 // 运行锁：拿不到说明已有机器人在跑（或者 forget-person 正在删数据），拒绝启动。
@@ -204,6 +215,8 @@ const history = new ConversationHistory({ db, writer, tenantId: fish.tenantId })
 const aliases = new PersonAliases({ db, writer, tenantId: fish.tenantId });
 // 记得的事（事实）：回复时读，后台提炼写；到期的每天清理一次。
 const facts = new FactStore({ db, writer, tenantId: fish.tenantId });
+// 见闻（逛 B 站攒下的）：不含群友的数据，走连接池；到期的每天清理一次。
+const browseStore = browseOn ? new BrowseStore({ db, tenantId: fish.tenantId }) : null;
 // 各项分开清理：一项失败不能拖累另一项（对话历史含聊天原文，必须按期删除）。
 async function prune() {
   try {
@@ -231,6 +244,12 @@ async function prune() {
     if (usage || events) log.info('ops.pruned', { msg: '已清理 90 天前的花费记录和事件', usage, events });
   } catch (error) {
     log.error('ops.prune_failed', { msg: '清理花费记录和事件失败', error });
+  }
+  try {
+    const browsed = await browseStore?.prune();
+    if (browsed?.notes || browsed?.trips) log.info('browse.pruned', { msg: '已清理到期的见闻和 30 天前的逛过记录', ...browsed });
+  } catch (error) {
+    log.error('browse.prune_failed', { msg: '清理见闻失败', error });
   }
   const logFiles = log.pruneFiles();
   if (logFiles) log.info('log.pruned', { msg: '已清理过期的日志文件', count: logFiles });
@@ -275,6 +294,7 @@ const handleEvent = createQQHandler({
   looker,
   mood: fish.mood,
   moodTexts,
+  browse: browseStore,
   status,
 });
 
@@ -283,6 +303,18 @@ const extractor = memoryExtraction ? new MemoryExtractor({
   db, writer, tenantId: fish.tenantId, aliases, facts, logger: log, quietMs: memoryQuietMs, batchForce: memoryBatchForce,
   brain: new DeepSeekBrain({
     apiKey, model: memoryModel, webSearch: false, reasoningEffort: 'none', logger: log, dailyBudgetCny, ledger,
+  }),
+}).start() : null;
+// 自己逛 B 站：flash，不联网、不思考；花费记在同一本账上，过了上限的 80% 就不逛。
+for (const warning of browseConfig.warnings) log.warn('browse.config', { msg: warning });
+const browser = browseOn ? new BrowseSchedule({
+  tenantId: fish.tenantId, logger: log, slots: browseConfig.slots,
+  trip: new BrowseTrip({
+    adapter: bilibili, store: browseStore, config: browseConfig, // 和看链接共用一个：风控、限流、登录状态一起算
+    mood: fish.mood, ledger, dailyBudgetCny, logger: log,
+    brain: new DeepSeekBrain({
+      apiKey, model: browseModel, webSearch: false, reasoningEffort: 'none', logger: log, dailyBudgetCny, ledger,
+    }),
   }),
 }).start() : null;
 // 一个长期存在的客户端：断线重连、请求超时、无响应探测、发送节流都在客户端内部完成。
@@ -312,6 +344,7 @@ async function shutdown(signal) {
   client.stop();
   extractor?.stop();
   try {
+    await browser?.stop(); // 正在逛的停下、记一笔（最多等 5 秒），再关数据库
     await status.stop();
     await fish.stop();
     await writer.close();
@@ -330,6 +363,7 @@ log.info('bot.started', {
   memoryExtraction, memoryModel: memoryExtraction ? memoryModel : undefined,
   imageUnderstanding, imageModel: imageUnderstanding ? imageModel : undefined, bilibiliLinks,
   bilibiliSummary: bilibiliLinks && bilibili.hasLogin,
+  browse: browseOn, browseModel: browseOn ? browseModel : undefined,
   memoryQuietMs: memoryExtraction ? memoryQuietMs : undefined,
   botNames, ignoreQQ: settings.values.ignoreQQ.length || undefined, groupContext: groupContextOn,
 });
